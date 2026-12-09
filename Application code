@@ -1,0 +1,555 @@
+import tkinter as tk
+from tkinter import ttk, messagebox
+import serial
+import threading
+import queue
+import sqlite3
+from datetime import datetime
+
+# =====================================
+# SETTINGS
+# =====================================
+
+COM_PORT = "COM12"       # Change to your Arduino COM
+BAUD_RATE = 9600
+DB_NAME = "parking.db"
+
+# =====================================
+# COLORS
+# =====================================
+
+BG = "#101827"
+CARD = "#1E293B"
+NAVY = "#263B55"
+BLUE = "#3498DB"
+GREEN = "#2ECC71"
+ORANGE = "#F39C12"
+WHITE = "#FFFFFF"
+GRAY = "#94A3B8"
+RED = "#E74C3C"
+
+# =====================================
+# DATABASE
+# =====================================
+
+db = sqlite3.connect(DB_NAME, check_same_thread=False)
+cursor = db.cursor()
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS vehicles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vehicle_code TEXT,
+    entry_time TEXT,
+    exit_time TEXT
+)
+""")
+
+db.commit()
+
+db_lock = threading.Lock()
+
+# =====================================
+# SERIAL QUEUE
+# =====================================
+
+serial_queue = queue.Queue()
+
+# =====================================
+# DATABASE FUNCTIONS
+# =====================================
+
+def save_entry():
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with db_lock:
+        cursor.execute(
+            """
+            INSERT INTO vehicles
+            (vehicle_code, entry_time, exit_time)
+            VALUES (?, ?, NULL)
+            """,
+            ("", now)
+        )
+
+        vehicle_id = cursor.lastrowid
+        code = f"CAR-{vehicle_id:04d}"
+
+        cursor.execute(
+            "UPDATE vehicles SET vehicle_code=? WHERE id=?",
+            (code, vehicle_id)
+        )
+
+        db.commit()
+
+    return code
+
+
+def save_exit():
+
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with db_lock:
+        cursor.execute("""
+            SELECT id, vehicle_code
+            FROM vehicles
+            WHERE exit_time IS NULL
+            ORDER BY id ASC
+            LIMIT 1
+        """)
+
+        result = cursor.fetchone()
+
+        if result:
+            cursor.execute(
+                """
+                UPDATE vehicles
+                SET exit_time=?
+                WHERE id=?
+                """,
+                (now, result[0])
+            )
+
+            db.commit()
+            return result[1]
+
+    return None
+
+
+# =====================================
+# SERIAL CONNECTION
+# =====================================
+
+def read_arduino():
+
+    try:
+
+        arduino = serial.Serial(
+            COM_PORT,
+            BAUD_RATE,
+            timeout=1
+        )
+
+        # Allow Arduino to reset after opening Serial
+        import time
+        time.sleep(2)
+
+        serial_queue.put(("CONNECTED", ""))
+
+        while True:
+
+            data = arduino.readline().decode(
+                "utf-8",
+                errors="ignore"
+            ).strip()
+
+            if data:
+                serial_queue.put(("DATA", data))
+
+    except Exception as error:
+
+        serial_queue.put(("ERROR", str(error)))
+
+
+# =====================================
+# MAIN WINDOW
+# =====================================
+
+root = tk.Tk()
+
+root.title("SMART PARKING MANAGEMENT SYSTEM")
+root.geometry("1150x750")
+root.minsize(950, 650)
+root.configure(bg=BG)
+
+# =====================================
+# HEADER
+# =====================================
+
+header = tk.Frame(
+    root,
+    bg=NAVY,
+    height=85
+)
+
+header.pack(fill="x", padx=20, pady=15)
+header.pack_propagate(False)
+
+tk.Label(
+    header,
+    text="SMART PARKING",
+    font=("Arial", 25, "bold"),
+    fg=WHITE,
+    bg=NAVY
+).pack(side="left", padx=25, pady=20)
+
+status_label = tk.Label(
+    header,
+    text="● CONNECTING...",
+    font=("Arial", 12, "bold"),
+    fg=ORANGE,
+    bg=NAVY
+)
+
+status_label.pack(side="right", padx=25)
+
+
+# =====================================
+# DASHBOARD CARDS
+# =====================================
+
+dashboard = tk.Frame(root, bg=BG)
+dashboard.pack(fill="x", padx=20, pady=10)
+
+
+def create_card(title, color):
+
+    card = tk.Frame(
+        dashboard,
+        bg=CARD,
+        height=120
+    )
+
+    card.pack(
+        side="left",
+        expand=True,
+        fill="x",
+        padx=8
+    )
+
+    card.pack_propagate(False)
+
+    tk.Label(
+        card,
+        text=title,
+        font=("Arial", 14),
+        fg=GRAY,
+        bg=CARD
+    ).pack(pady=(20, 5))
+
+    number = tk.Label(
+        card,
+        text="0",
+        font=("Arial", 30, "bold"),
+        fg=color,
+        bg=CARD
+    )
+
+    number.pack()
+
+    return number
+
+
+inside_value = create_card("CARS INSIDE", GREEN)
+
+entry_value = create_card("TOTAL ENTRIES", BLUE)
+
+exit_value = create_card("TOTAL EXITS", ORANGE)
+
+
+# =====================================
+# ACTIVITY TITLE
+# =====================================
+
+tk.Label(
+    root,
+    text="VEHICLE ACTIVITY",
+    font=("Arial", 20, "bold"),
+    fg=WHITE,
+    bg=BG
+).pack(anchor="w", padx=30, pady=15)
+
+
+# =====================================
+# TABLE
+# =====================================
+
+table_frame = tk.Frame(
+    root,
+    bg=CARD
+)
+
+table_frame.pack(
+    fill="both",
+    expand=True,
+    padx=20,
+    pady=5
+)
+
+style = ttk.Style()
+
+style.theme_use("clam")
+
+style.configure(
+    "Treeview",
+    background=CARD,
+    foreground=WHITE,
+    fieldbackground=CARD,
+    rowheight=38,
+    font=("Arial", 11)
+)
+
+style.configure(
+    "Treeview.Heading",
+    background=NAVY,
+    foreground=WHITE,
+    font=("Arial", 11, "bold")
+)
+
+style.map(
+    "Treeview",
+    background=[("selected", BLUE)],
+    foreground=[("selected", WHITE)]
+)
+
+columns = (
+    "Code",
+    "Entry",
+    "Exit",
+    "Duration",
+    "Status"
+)
+
+table = ttk.Treeview(
+    table_frame,
+    columns=columns,
+    show="headings"
+)
+
+for col in columns:
+
+    table.heading(col, text=col)
+
+    table.column(
+        col,
+        anchor="center",
+        width=180
+    )
+
+table.pack(
+    fill="both",
+    expand=True,
+    padx=10,
+    pady=10
+)
+
+
+# =====================================
+# FOOTER
+# =====================================
+
+footer = tk.Frame(root, bg=BG)
+
+footer.pack(
+    fill="x",
+    padx=25,
+    pady=15
+)
+
+message_label = tk.Label(
+    footer,
+    text="Waiting for vehicle...",
+    font=("Arial", 12),
+    fg=GRAY,
+    bg=BG
+)
+
+message_label.pack(side="left")
+
+
+# =====================================
+# REFRESH TABLE
+# =====================================
+
+def refresh_table():
+
+    for item in table.get_children():
+        table.delete(item)
+
+    with db_lock:
+
+        cursor.execute("""
+            SELECT vehicle_code, entry_time, exit_time
+            FROM vehicles
+            ORDER BY id DESC
+            LIMIT 100
+        """)
+
+        records = cursor.fetchall()
+
+    for code, entry, exit_time in records:
+
+        if exit_time:
+
+            start = datetime.strptime(
+                entry,
+                "%Y-%m-%d %H:%M:%S"
+            )
+
+            end = datetime.strptime(
+                exit_time,
+                "%Y-%m-%d %H:%M:%S"
+            )
+
+            duration = str(end - start)
+            status = "EXITED"
+
+        else:
+
+            duration = "Still Inside"
+            status = "INSIDE"
+
+        table.insert(
+            "",
+            "end",
+            values=(
+                code,
+                entry,
+                exit_time or "-",
+                duration,
+                status
+            )
+        )
+
+
+# =====================================
+# UPDATE DASHBOARD
+# =====================================
+
+def update_dashboard():
+
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    with db_lock:
+
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM vehicles
+            WHERE exit_time IS NULL
+        """)
+
+        inside = cursor.fetchone()[0]
+
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM vehicles
+            WHERE entry_time LIKE ?
+        """, (today + "%",))
+
+        entries = cursor.fetchone()[0]
+
+        cursor.execute("""
+            SELECT COUNT(*)
+            FROM vehicles
+            WHERE exit_time LIKE ?
+        """, (today + "%",))
+
+        exits = cursor.fetchone()[0]
+
+    inside_value.config(text=str(inside))
+    entry_value.config(text=str(entries))
+    exit_value.config(text=str(exits))
+
+
+# =====================================
+# PROCESS ARDUINO EVENTS
+# =====================================
+
+def process_serial():
+
+    while not serial_queue.empty():
+
+        event_type, value = serial_queue.get()
+
+        if event_type == "CONNECTED":
+
+            status_label.config(
+                text="● ARDUINO CONNECTED",
+                fg=GREEN
+            )
+
+            message_label.config(
+                text="System is ready"
+            )
+
+        elif event_type == "ERROR":
+
+            status_label.config(
+                text="● DISCONNECTED",
+                fg=RED
+            )
+
+            message_label.config(
+                text="Serial Error: " + value
+            )
+
+        elif event_type == "DATA":
+
+            if value == "ENTRY":
+
+                code = save_entry()
+
+                message_label.config(
+                    text=f"Vehicle Entered: {code}"
+                )
+
+            elif value == "EXIT":
+
+                code = save_exit()
+
+                if code:
+
+                    message_label.config(
+                        text=f"Vehicle Exited: {code}"
+                    )
+
+                else:
+
+                    message_label.config(
+                        text="Exit detected - No active vehicle"
+                    )
+
+            refresh_table()
+            update_dashboard()
+
+    root.after(200, process_serial)
+
+
+# =====================================
+# START SERIAL THREAD
+# =====================================
+
+serial_thread = threading.Thread(
+    target=read_arduino,
+    daemon=True
+)
+
+serial_thread.start()
+
+
+# =====================================  
+# START APPLICATION
+# =====================================
+
+refresh_table()
+update_dashboard()
+
+process_serial()
+
+
+# =====================================
+# CLOSE APPLICATION
+# =====================================
+
+def close_app():
+
+    db.close()
+    root.destroy()
+
+
+root.protocol(
+    "WM_DELETE_WINDOW",
+    close_app
+)
+
+root.mainloop()
